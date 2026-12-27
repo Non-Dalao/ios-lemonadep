@@ -38,7 +38,7 @@ index 51c7919..bbf5e9a 100644
  		return EBUSY;
  	}
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 9c4f121..7b456dc 100644
+index 9c4f121..066ad8f 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -545,6 +545,464 @@ touch_se_init(void)
@@ -52,7 +52,7 @@ index 9c4f121..7b456dc 100644
 + * we drive SDA (GPIO 20) and SCL (GPIO 21) directly via open-drain GPIO
 + * bit-banging on flat TLMM (0x0f000000), supporting clock stretching.
 + */
-+#define LEM_TLMM_PA            0x0f000000u
++#define LEM_TLMM_PA            0x0f100000u
 +#define LEM_TLMM_SIZE          0x100000u
 +#define LEM_GPIO_SDA           20u
 +#define LEM_GPIO_SCL           21u
