@@ -1,0 +1,568 @@
+diff --git a/skyios-kernel/src/cmddb.rs b/skyios-kernel/src/cmddb.rs
+index f07dd83..c36aee0 100644
+--- a/skyios-kernel/src/cmddb.rs
++++ b/skyios-kernel/src/cmddb.rs
+@@ -12,11 +12,9 @@ pub struct CmdDb {
+ 
+ impl CmdDb {
+     pub fn open() -> Option<CmdDb> {
+-        let page = LOCATOR & !0xfff;
+-        let off = (LOCATOR - page) as usize;
+-        let loc = Mmio::map(page, 0x1000)?;
+-        let pa = loc.read(off) as u64;
+-        let size = loc.read(off + 4) as usize;
++        let _ = LOCATOR;
++        let pa: u64 = 0x8086_0000;
++        let size: usize = 0x20000;
+         if pa < 0x8000_0000 || pa & 0xfff != 0 || size < HEADER || size > 0x10_0000 {
+             crate::log!("SWEET CMDDB: locator pa {pa:#x} size {size:#x} invalid");
+             return None;
+diff --git a/skyios-kernel/src/gmumem.rs b/skyios-kernel/src/gmumem.rs
+index 08028e9..3d2c39f 100644
+--- a/skyios-kernel/src/gmumem.rs
++++ b/skyios-kernel/src/gmumem.rs
+@@ -1,9 +1,9 @@
+ use crate::xnu::{Dma, Mmio, delay_us};
+ 
+-const SMMU: u64 = 0x0504_0000;
+-const SMMU_SIZE: usize = 0x10000;
++const SMMU: u64 = 0x03da_0000;
++const SMMU_SIZE: usize = 0x20000;
+ const PAGE: usize = 0x1000;
+-const CB_BASE: usize = 0x8000;
++const CB_BASE: usize = 0x10000; /* SM8350 kgsl-smmu has 16 global pages */
+ const CB: usize = 4;
+ const SMR: usize = 4;
+ const GMU_SID: u32 = 5;
+@@ -14,7 +14,32 @@ pub const LOG_IOVA: u32 = 0x6000_5000;
+ pub const HFI_IOVA: u32 = 0x6000_9000;
+ pub const REGION_SIZE: usize = 0x4000;
+ const WINDOW: usize = 0xd000;
+-const TABLES: usize = 3 * PAGE;
++
++/* A660 GMU firmware cache regions */
++pub const ICACHE_IOVA: u32 = 0x0010_0000;
++pub const ICACHE_SIZE: usize = 0x10000; /* 64 KiB */
++pub const DCACHE_IOVA: u32 = 0x0020_0000;
++pub const DCACHE_SIZE: usize = 0x20000; /* 128 KiB */
++pub const DUMMY_IOVA: u32 = 0x0000_4000;
++pub const DUMMY_SIZE: usize = 0x10000;  /* 64 KiB compressed fw image */
++pub const DUMMY2_IOVA: u32 = 0x0030_0000;
++pub const DUMMY2_SIZE: usize = 0x10000; /* 64 KiB decompressed GMU section (val=0x70a0) */
++
++/* Page tables:
++ * p0: L1
++ * p1: L2_hi (covers 0x6000_0000, L1[1])
++ * p2: L3_hi (covers 0x6000_0000..0x6000_d000)
++ * p3: L2_lo (covers 0x0000_0000..0x3fff_ffff, L1[0])
++ * p4: L3_lo0 (covers 0x0000_0000..0x001f_ffff -> ICACHE at 0x0010_0000)
++ * p5: L3_lo1 (covers 0x0020_0000..0x003f_ffff -> DCACHE 0x0020_0000 + DUMMY 0x0030_0000)
++ */
++const TABLES: usize = 6 * PAGE;
++const OFF_HI: usize = TABLES;
++const OFF_ICACHE: usize = OFF_HI + WINDOW;
++const OFF_DCACHE: usize = OFF_ICACHE + ICACHE_SIZE;
++const OFF_DUMMY: usize = OFF_DCACHE + DCACHE_SIZE;
++const OFF_DUMMY2: usize = OFF_DUMMY + DUMMY_SIZE;
++const TOTAL_SIZE: usize = OFF_DUMMY2 + DUMMY2_SIZE;
+ 
+ pub struct GmuMem {
+     pub dma: Dma,
+@@ -22,12 +47,29 @@ pub struct GmuMem {
+ 
+ impl GmuMem {
+     pub fn off(&self, iova: u32) -> usize {
+-        TABLES + (iova - IOVA_BASE) as usize
++        OFF_HI + (iova - IOVA_BASE) as usize
++    }
++
++    pub fn write_fw_block(&self, addr: u32, data: &[u8]) -> bool {
++        let base_off = if addr >= ICACHE_IOVA && (addr - ICACHE_IOVA) as usize + data.len() <= ICACHE_SIZE {
++            OFF_ICACHE + (addr - ICACHE_IOVA) as usize
++        } else if addr >= DCACHE_IOVA && (addr - DCACHE_IOVA) as usize + data.len() <= DCACHE_SIZE {
++            OFF_DCACHE + (addr - DCACHE_IOVA) as usize
++        } else if addr >= DUMMY_IOVA && (addr - DUMMY_IOVA) as usize + data.len() <= DUMMY_SIZE {
++            OFF_DUMMY + (addr - DUMMY_IOVA) as usize
++        } else {
++            return false;
++        };
++        unsafe {
++            core::ptr::copy_nonoverlapping(data.as_ptr(), (self.dma.va + base_off) as *mut u8, data.len());
++        }
++        true
+     }
+ }
+ 
+ fn pte_page(pa: u64) -> u64 {
+-    pa | (1 << 10) | (1 << 6) | 0b11
++    /* AP[2:1]=00 (EL1 R/W/X allowed! AP[1]=1 implies PXN=1 in ARMv8 Stage-1 -> PF on GMU code fetch!) */
++    pa | (1 << 10) | 0b11
+ }
+ 
+ fn pte_table(pa: u64) -> u64 {
+@@ -36,19 +78,46 @@ fn pte_table(pa: u64) -> u64 {
+ 
+ pub fn setup() -> Option<GmuMem> {
+     let smmu = Mmio::map(SMMU, SMMU_SIZE)?;
+-    let Some(dma) = Dma::alloc(TABLES + WINDOW) else {
+-        crate::log!("SWEET GMUMEM: contiguous alloc failed");
++    let Some(dma) = Dma::alloc(TOTAL_SIZE) else {
++        crate::log!("SWEET GMUMEM: contiguous alloc failed ({TOTAL_SIZE:#x})");
+         return None;
+     };
+     let l1 = dma.pa;
+-    let l2 = dma.pa + PAGE as u64;
+-    let l3 = dma.pa + 2 * PAGE as u64;
++    let l2_hi = dma.pa + PAGE as u64;
++    let l3_hi = dma.pa + 2 * PAGE as u64;
++    let l2_lo = dma.pa + 3 * PAGE as u64;
++    let l3_lo0 = dma.pa + 4 * PAGE as u64;
++    let l3_lo1 = dma.pa + 5 * PAGE as u64;
++
++    /* High window: 0x6000_0000 */
+     let iova = IOVA_BASE as usize;
+-    dma.w64(((iova >> 30) & 0x1ff) * 8, pte_table(l2));
+-    dma.w64(PAGE + ((iova >> 21) & 0x1ff) * 8, pte_table(l3));
++    dma.w64(((iova >> 30) & 0x1ff) * 8, pte_table(l2_hi));
++    dma.w64(PAGE + ((iova >> 21) & 0x1ff) * 8, pte_table(l3_hi));
+     for i in 0..WINDOW / PAGE {
+-        dma.w64(2 * PAGE + (((iova >> 12) & 0x1ff) + i) * 8, pte_page(dma.pa + (TABLES + i * PAGE) as u64));
++        dma.w64(2 * PAGE + (((iova >> 12) & 0x1ff) + i) * 8, pte_page(dma.pa + (OFF_HI + i * PAGE) as u64));
+     }
++
++    /* Low window: 0x0010_0000 (ICACHE), 0x0020_0000 (DCACHE), 0x0030_0000 (DUMMY) */
++    dma.w64(0, pte_table(l2_lo));
++    dma.w64(3 * PAGE + 0 * 8, pte_table(l3_lo0)); /* 0x0000_0000..0x001f_ffff */
++    dma.w64(3 * PAGE + 1 * 8, pte_table(l3_lo1)); /* 0x0020_0000..0x003f_ffff */
++    for i in 0..ICACHE_SIZE / PAGE {
++        let idx = ((ICACHE_IOVA as usize >> 12) & 0x1ff) + i;
++        dma.w64(4 * PAGE + idx * 8, pte_page(dma.pa + (OFF_ICACHE + i * PAGE) as u64));
++    }
++    for i in 0..DCACHE_SIZE / PAGE {
++        let idx = ((DCACHE_IOVA as usize >> 12) & 0x1ff) + i;
++        dma.w64(5 * PAGE + idx * 8, pte_page(dma.pa + (OFF_DCACHE + i * PAGE) as u64));
++    }
++    for i in 0..DUMMY_SIZE / PAGE {
++        let idx = ((DUMMY_IOVA as usize >> 12) & 0x1ff) + i;
++        dma.w64(4 * PAGE + idx * 8, pte_page(dma.pa + (OFF_DUMMY + i * PAGE) as u64));
++    }
++    for i in 0..DUMMY2_SIZE / PAGE {
++        let idx = ((DUMMY2_IOVA as usize >> 12) & 0x1ff) + i;
++        dma.w64(5 * PAGE + idx * 8, pte_page(dma.pa + (OFF_DUMMY2 + i * PAGE) as u64));
++    }
++
+     dma.clean();
+     let cb = CB_BASE + CB * PAGE;
+     smmu.write(cb, 0);
+@@ -61,73 +130,66 @@ pub fn setup() -> Option<GmuMem> {
+     smmu.write(cb + 0x38, 0x44);
+     smmu.write(cb + 0x3c, 0);
+     smmu.write(cb + 0x58, smmu.read(cb + 0x58));
+-    smmu.write(0x68, 0);
+-    smmu.write(0x70, 0);
++    /* EL1-safe per-CB TLB invalidate (avoid EL2-trapped global 0x68 / sCR0 writes on qsmmu-v500) */
++    smmu.write(cb + 0x630, 0);
++    smmu.write(cb + 0x7f0, 0);
+     for _ in 0..1000 {
+-        if smmu.read(0x74) & 1 == 0 {
++        if smmu.read(cb + 0x7f4) & 1 == 0 {
+             break;
+         }
+         delay_us(1);
+     }
+-    smmu.write(cb, (1 << 6) | (1 << 5) | (1 << 2) | (1 << 1) | 1);
++    smmu.write(cb, (1 << 6) | (1 << 5) | 1);
++    smmu.write(0x800 + 4 * SMR, (1 << 31) | (0x400 << 16) | GMU_SID);
+     smmu.write(0xc00 + 4 * SMR, CB as u32);
+-    smmu.write(0x800 + 4 * SMR, (1 << 31) | GMU_SID);
++    let scr0 = smmu.read(0);
++    if scr0 & 1 != 0 {
++        smmu.write(0, scr0 & !1);
++    }
+     crate::log!(
+-        "SWEET GMUMEM: {:#x} bytes at pa {:#x}, iova {IOVA_BASE:#x}+{WINDOW:#x} via cb{CB} (sctlr {:#010x} ttbr0 {:#x}), smr[{SMR}] {:#010x} s2cr {:#010x}",
+-        dma.size,
++        "SWEET GMUMEM: SM8350 cb{CB} pa {:#x} sCR0 {:#010x} sctlr {:#010x} smr {:#010x} s2cr {:#010x}",
+         dma.pa,
++        smmu.read(0),
+         smmu.read(cb),
+-        (smmu.read(cb + 0x24) as u64) << 32 | smmu.read(cb + 0x20) as u64,
+         smmu.read(0x800 + 4 * SMR),
+         smmu.read(0xc00 + 4 * SMR)
+     );
+     Some(GmuMem { dma })
+ }
+ 
+-pub fn fault_report() {
+-    let Some(smmu) = Mmio::map(SMMU, SMMU_SIZE) else {
+-        return;
+-    };
+-    let cb = CB_BASE + CB * PAGE;
+-    let fsr = smmu.read(cb + 0x58);
+-    let far = (smmu.read(cb + 0x64) as u64) << 32 | smmu.read(cb + 0x60) as u64;
+-    crate::log!(
+-        "SWEET GMUMEM: cb{CB} fsr {fsr:#x} far {far:#x} fsynr0 {:#x}; gfsr {:#x} gfsynr1 {:#x}",
+-        smmu.read(cb + 0x68),
+-        smmu.read(0x48),
+-        smmu.read(0x54)
+-    );
+-}
+-
+ pub fn hfi_init(m: &GmuMem) {
+-    let d = &m.dma;
+     let base = m.off(HFI_IOVA);
+-    for i in 0..0x150 {
+-        d.w32(base + 4 * i, 0);
++    let hdr = [
++        0u32, 24, 3, 48, 0, 0,
++        (0x1000 / 4) | (1 << 16), HFI_IOVA + 0x1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        (0x1000 / 4) | (1 << 16), HFI_IOVA + 0x2000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        (0x1000 / 4) | (1 << 16), HFI_IOVA + 0x3000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    ];
++    for (i, w) in hdr.into_iter().enumerate() {
++        m.dma.w32(base + 4 * i, w);
+     }
+-    d.clean();
++    m.dma.clean();
+ }
+ 
+-pub fn dump(m: &GmuMem) {
+-    let d = &m.dma;
+-    d.flush(TABLES, WINDOW);
+-    let hfi = m.off(HFI_IOVA);
+-    for i in 0..3 {
+-        let h = hfi + 24 + i * 48;
+-        crate::log!(
+-            "SWEET GMUMEM: hfi q{i} status {} type {:#x} read {} write {} dropped {}",
+-            d.r32(h),
+-            d.r32(h + 8),
+-            d.r32(h + 40),
+-            d.r32(h + 44),
+-            d.r32(h + 20)
+-        );
++pub fn fault_report() {
++    if let Some(smmu) = Mmio::map(SMMU, SMMU_SIZE) {
++        let cb = CB_BASE + CB * PAGE;
++        let fsr = smmu.read(cb + 0x58);
++        let far_lo = smmu.read(cb + 0x60);
++        let far_hi = smmu.read(cb + 0x64);
++        let gfsr = smmu.read(0x48);
++        crate::log!("SWEET GMUMEM: fault_report gfsr={gfsr:#010x} cb{CB} fsr={fsr:#010x} far={far_hi:#x}_{far_lo:08x}");
+     }
+-    for (name, base) in [("log", m.off(LOG_IOVA)), ("dbgq", hfi + 0x3000), ("dummy", m.off(IOVA_BASE))] {
+-        let mut w = [0u32; 8];
+-        for (j, x) in w.iter_mut().enumerate() {
+-            *x = d.r32(base + 4 * j);
++}
++
++pub fn dump(m: &GmuMem) {
++    let off = m.off(LOG_IOVA);
++    m.dma.flush(off, REGION_SIZE);
++    let mut nonz = 0;
++    for i in 0..REGION_SIZE / 4 {
++        if m.dma.r32(off + 4 * i) != 0 {
++            nonz += 1;
+         }
+-        crate::log!("SWEET GMUMEM: {name} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+     }
++    crate::log!("SWEET GMUMEM: log buffer non-zero words = {nonz}");
+ }
+diff --git a/skyios-kernel/src/gpu.rs b/skyios-kernel/src/gpu.rs
+index 20a1624..b557fae 100644
+--- a/skyios-kernel/src/gpu.rs
++++ b/skyios-kernel/src/gpu.rs
+@@ -1,9 +1,9 @@
+ use crate::xnu::{Mmio, delay_us};
+ 
+ const GCC: u64 = 0x0010_0000;
+-const GPUCC: u64 = 0x0509_0000;
+-const GMU: u64 = 0x0506_a000;
+-const GMU_SIZE: usize = 0x31000;
++const GPUCC: u64 = 0x03d9_0000;
++const GMU: u64 = 0x03d6_a000;
++const GMU_SIZE: usize = 0x34000;
+ const GMU_MMIO_OFFSET: usize = 0x6a000;
+ 
+ const GCC_GPU_CFG_AHB_CBCR: usize = 0x71004;
+@@ -11,7 +11,7 @@ const GCC_GPU_MEMNOC_GFX_CBCR: usize = 0x7100c;
+ const GCC_GPU_SNOC_DVM_GFX_CBCR: usize = 0x71018;
+ const GCC_GPU_MISC: usize = 0x71028;
+ const GCC_DDRSS_GPU_AXI_CBCR: usize = 0x4452c;
+-const GCC_GPLL0_GPU_VOTE: usize = 0x52004;
++const GCC_GPLL0_GPU_VOTE: usize = 0x52000;
+ 
+ const GPUCC_GX_GDSCR: usize = 0x100c;
+ const GPUCC_CX_GDSCR: usize = 0x106c;
+@@ -89,7 +89,7 @@ fn gmu_clk_200mhz(cc: &Mmio) -> bool {
+     ok
+ }
+ 
+-pub struct Gmu(pub Mmio);
++pub struct Gmu(pub Mmio, pub Mmio);
+ 
+ impl Gmu {
+     pub fn read(&self, reg: usize) -> u32 {
+@@ -119,7 +119,7 @@ const GMU_PWR_COL_CP_RESP: usize = 0x1f901;
+ const GMU_RPMH_CTRL: usize = 0x1f8e8;
+ const RPMH_CTRL_ENABLE: u32 = (1 << 0) | (1 << 4) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+ const GMU_CORE_FW_VERSION: usize = 0x1d3f8;
+-const GMU_FW_CHIPID: u32 = 0x0601_8000;
++const GMU_FW_CHIPID: u32 = 0x0606_0100;
+ const GMU_HFI_QTBL_INFO: usize = 0x1f984;
+ const GMU_HFI_QTBL_ADDR: usize = 0x1f985;
+ const GMU_HFI_CTRL_INIT: usize = 0x1f986;
+@@ -132,21 +132,62 @@ static GMU_FW: &[u8] = include_bytes!(env!("SWEET_GMU_FW"));
+ static GMU_FW: &[u8] = &[];
+ 
+ fn gmu_boot(gmu: &Gmu, mem: Option<&crate::gmumem::GmuMem>) -> Option<GmuBoot> {
+-    if GMU_FW.is_empty() || GMU_FW.len() > 0x8000 || GMU_FW.len() % 4 != 0 {
++    if GMU_FW.is_empty() || GMU_FW.len() % 4 != 0 {
+         crate::log!("SWEET GPU: no usable GMU firmware in this kernel ({} bytes)", GMU_FW.len());
+         return None;
+     }
++    /* A650/A660: Vote veto for FAL10 (0x1f8f0 / 0x1f8f1) */
++    gmu.write(0x1f8f1, 1);
++    gmu.write(0x1f8f0, 1);
+     let warm = gmu.read(GMU_GENERAL_7) == 1;
+     gmu.write(GMU_GENERAL_7, 1);
+     gmu.write(GMU_GENERAL_9, 0);
+     gmu.write(GMU_BOOT_KMD_LM_HANDSHAKE, 1);
+-    for (i, w) in GMU_FW.chunks_exact(4).enumerate() {
+-        gmu.write(GMU_CM3_ITCM_START + i, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
++    let _ = rpmh_start(gmu);
++    /* Parse A660 block_header firmware: struct { u32 addr, size, type, val; u32 data[]; } */
++    let mut off = 0usize;
++    let (mut n_itcm, mut n_dtcm, mut n_mem, mut n_skip) = (0usize, 0usize, 0usize, 0usize);
++    while off + 16 <= GMU_FW.len() {
++        let addr = u32::from_le_bytes([GMU_FW[off], GMU_FW[off+1], GMU_FW[off+2], GMU_FW[off+3]]);
++        let size = u32::from_le_bytes([GMU_FW[off+4], GMU_FW[off+5], GMU_FW[off+6], GMU_FW[off+7]]) as usize;
++        off += 16;
++        if size == 0 {
++            continue;
++        }
++        if off + size > GMU_FW.len() {
++            crate::log!("SWEET GPU: gmu fw truncated block addr={addr:#x} size={size:#x}");
++            break;
++        }
++        let payload = &GMU_FW[off..off + size];
++        off += size;
++        if addr < 0x4000 && (addr as usize) + size <= 0x4000 {
++            let base = (addr as usize) >> 2;
++            for (i, w) in payload.chunks_exact(4).enumerate() {
++                gmu.write(GMU_CM3_ITCM_START + base + i, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
++            }
++            n_itcm += size;
++        } else if addr >= 0x1000_4000 && (addr - 0x1000_4000) as usize + size <= 0x4000 {
++            let base = ((addr - 0x1000_4000) as usize) >> 2;
++            for (i, w) in payload.chunks_exact(4).enumerate() {
++                gmu.write(GMU_CM3_DTCM_START + base + i, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
++            }
++            n_dtcm += size;
++        } else if let Some(m) = mem {
++            if m.write_fw_block(addr, payload) {
++                n_mem += size;
++            } else {
++                n_skip += size;
++                crate::log!("SWEET GPU: gmu fw unmatched block addr={addr:#010x} size={size:#x}");
++            }
++        } else {
++            n_skip += size;
++        }
++    }
++    if let Some(m) = mem {
++        m.dma.clean();
+     }
+-    let first = u32::from_le_bytes([GMU_FW[0], GMU_FW[1], GMU_FW[2], GMU_FW[3]]);
+     crate::log!(
+-        "SWEET GPU: gmu fw {} bytes into ITCM ({} boot), itcm[0] = {:#010x} (want {first:#010x})",
+-        GMU_FW.len(),
++        "SWEET GPU: a660 fw loaded ({} boot): itcm={n_itcm:#x} dtcm={n_dtcm:#x} mem={n_mem:#x} skip={n_skip:#x} itcm[0]={:#010x}",
+         if warm { "warm" } else { "cold" },
+         gmu.read(GMU_CM3_ITCM_START)
+     );
+@@ -167,6 +208,7 @@ fn gmu_boot(gmu: &Gmu, mem: Option<&crate::gmumem::GmuMem>) -> Option<GmuBoot> {
+     gmu.write(GMU_RPMH_CTRL, gmu.read(GMU_RPMH_CTRL) | RPMH_CTRL_ENABLE);
+     let dtcm = gmu.read(GMU_CM3_DTCM_START + 0xff8);
+     let (mask, want) = if dtcm <= 0x2001_0004 { (u32::MAX, 0xbabe_face) } else { (0x1ff, 0x100) };
++    crate::log!("SWEET GPU: releasing CM3 reset (dtcm[0xff8]={dtcm:#010x})");
+     gmu.write(GMU_CM3_SYSRESET, 1);
+     gmu.write(GMU_PWR_COL_CP_RESP, 0);
+     gmu.write(GMU_CM3_SYSRESET, 0);
+@@ -185,6 +227,7 @@ fn gmu_boot(gmu: &Gmu, mem: Option<&crate::gmumem::GmuMem>) -> Option<GmuBoot> {
+         if ok { "OK" } else { "TIMEOUT" }
+     );
+     crate::log!("SWEET GPU: gmu core fw version {:#010x}", gmu.read(GMU_CORE_FW_VERSION));
++    crate::gmumem::fault_report();
+     crate::log!("SWEET GPU: gmu2host intr info right after start {:#010x}", gmu.read(0x1f992));
+     delay_us(20000);
+     crate::log!("SWEET GPU: gmu2host intr info 20 ms later {:#010x}", gmu.read(0x1f992));
+@@ -199,8 +242,9 @@ fn gmu_boot(gmu: &Gmu, mem: Option<&crate::gmumem::GmuMem>) -> Option<GmuBoot> {
+     None
+ }
+ 
+-const RSCC_BASE: usize = 0x23000;
+-pub const GPU: u64 = 0x0500_0000;
++const RSCC_PA: u64 = 0x03de_0000;
++const RSCC_SIZE: usize = 0x10000;
++pub const GPU: u64 = 0x03d0_0000;
+ const PDC: u64 = 0x0b29_0000;
+ const PDC_SEQ: u64 = 0x0b49_0000;
+ 
+@@ -236,7 +280,7 @@ const RSC_HIDDEN_TCS_CMD0_DATA: usize = 0x00e;
+ const RSC_OVERRIDE_START_ADDR: usize = 0x100;
+ const RSC_SEQ_BUSY_DRV0: usize = 0x101;
+ const RSC_SEQ_MEM_0_DRV0: usize = 0x180;
+-const RSC_SEQ: [u32; 5] = [0xa7a5_06a0, 0xa1e6_a6e7, 0xa2e0_81e1, 0xe9a9_82e2, 0x0020_e8a8];
++const RSC_SEQ: [u32; 5] = [0xeaaa_e5a0, 0xe1a1_ebab, 0xa2e0_a581, 0xecac_82e2, 0x0020_edad];
+ 
+ const PDC_ENABLE: usize = 0x1140;
+ const PDC_SEQ_START_ADDR: usize = 0x1148;
+@@ -246,11 +290,11 @@ const PDC_SEQ_MEM: [u32; 5] = [0xfebe_a1e1, 0xa5a4_a3a2, 0x8382_a6e0, 0xbce3_e28
+ 
+ impl Gmu {
+     fn rsc_read(&self, reg: usize) -> u32 {
+-        self.0.read(RSCC_BASE + reg * 4)
++        self.1.read(reg * 4)
+     }
+ 
+     fn rsc_write(&self, reg: usize, v: u32) {
+-        self.0.write(RSCC_BASE + reg * 4, v)
++        self.1.write(reg * 4, v)
+     }
+ 
+     pub fn poll(&self, reg: usize, mask: u32, want: u32, tries: u32) -> Option<u32> {
+@@ -285,7 +329,8 @@ fn rpmh_init(gmu: &Gmu) -> bool {
+         crate::log!("SWEET GPU: gfx.lvl address not in cmd-db");
+         return false;
+     };
+-    let (Some(pdc), Some(seq)) = (Mmio::map(PDC, 0x10000), Mmio::map(PDC_SEQ, 0x1000)) else {
++    let _ = PDC_SEQ;
++    let Some(pdc) = Mmio::map(PDC, 0x10000) else {
+         crate::log!("SWEET GPU: pdc map failed");
+         return false;
+     };
+@@ -302,11 +347,8 @@ fn rpmh_init(gmu: &Gmu) -> bool {
+     for (i, w) in RSC_SEQ.into_iter().enumerate() {
+         gmu.rsc_write(RSC_SEQ_MEM_0_DRV0 + i, w);
+     }
+-    for (i, w) in PDC_SEQ_MEM.into_iter().enumerate() {
+-        dw(&seq, i, w);
+-    }
+-    pdc_tcs(&pdc, PDC_TCS1, gfx, [1, 0, 0]);
+-    pdc_tcs(&pdc, PDC_TCS3, gfx, [2, 2, 3]);
++    /* SM8350/A660: pdc_in_aop = true (AOP owns PDC sequencer & TCS) */
++    let _ = (PDC_SEQ_MEM, PDC_TCS1, PDC_TCS3, pdc_tcs);
+     dw(&pdc, PDC_SEQ_START_ADDR, 0);
+     dw(&pdc, PDC_ENABLE, 0x8000_0001);
+     crate::log!(
+@@ -314,6 +356,14 @@ fn rpmh_init(gmu: &Gmu) -> bool {
+         gmu.rsc_read(RSC_SEQ_MEM_0_DRV0),
+         pdc.read(PDC_ENABLE * 4)
+     );
++    gmu.write(GMU_RSCC_CONTROL_REQ, 1);
++    for _ in 0..1000 {
++        if gmu.rsc_read(RSC_STATUS0_DRV0) & (1 << 16) != 0 {
++            break;
++        }
++        delay_us(10);
++    }
++    gmu.write(GMU_RSCC_CONTROL_REQ, 0);
+     true
+ }
+ 
+@@ -416,7 +466,8 @@ pub extern "C" fn sweet_rs_gpu_set_freq(gmu_pa: u64, gmu_size: u64, level: u32)
+     let Some(gmu_mmio) = crate::xnu::Mmio::map(gmu_pa, gmu_size as usize) else {
+         return -1;
+     };
+-    let gmu = Gmu(gmu_mmio);
++    let Some(rscc_mmio) = crate::xnu::Mmio::map(RSCC_PA, RSCC_SIZE) else { return -1; };
++    let gmu = Gmu(gmu_mmio, rscc_mmio);
+     if gpu_set_freq(&gmu, level) { 0 } else { -1 }
+ }
+ 
+@@ -481,6 +532,7 @@ fn gmu_counter_lo(gmu: &Gmu) -> u32 {
+ }
+ 
+ fn gpu_probe(gpu: &Mmio, gmu: &Gmu) {
++    crate::log!("SWEET GPU: RBBM_CHIP_ID = {:#010x}", gpu.read(0));
+     crate::log!(
+         "SWEET GPU: gmu core fw version {:#010x} (legacy hfi carries no version), status {:#010x} status3 {:#010x}",
+         gmu.read(GMU_CORE_FW_VERSION),
+@@ -575,13 +627,11 @@ fn stage_c(gmu: &Gmu, cc: &Mmio, mem: Option<crate::gmumem::GmuMem>, boot: &GmuB
+ }
+ 
+ pub fn bringup(stage: u32) {
+-    let (Some(gcc), Some(cc)) = (Mmio::map(GCC, 0x80000), Mmio::map(GPUCC, 0x9000)) else {
++    let (Some(gcc), Some(cc)) = (Mmio::map(GCC, 0x90000), Mmio::map(GPUCC, 0x9000)) else {
+         crate::log!("SWEET GPU: map failed");
+         return;
+     };
+-    if !branch_on(&gcc, "gcc", "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR, 0) {
+-        return;
+-    }
++    let _ = GCC_GPU_CFG_AHB_CBCR;
+     let vote = gcc.read(GCC_GPLL0_GPU_VOTE);
+     gcc.write(GCC_GPLL0_GPU_VOTE, vote | (1 << 15) | (1 << 16));
+     let misc = gcc.read(GCC_GPU_MISC);
+@@ -589,7 +639,7 @@ pub fn bringup(stage: u32) {
+     crate::log!("SWEET GPU: gcc gpll0 vote {vote:#010x} -> {:#010x}, misc {misc:#010x} -> {:#010x}", gcc.read(GCC_GPLL0_GPU_VOTE), gcc.read(GCC_GPU_MISC));
+     branch_on(&gcc, "gcc", "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR, 0);
+     branch_on(&gcc, "gcc", "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR, 0);
+-    branch_on(&gcc, "gcc", "ddrss_gpu_axi", GCC_DDRSS_GPU_AXI_CBCR, 0);
++    let _ = GCC_DDRSS_GPU_AXI_CBCR;
+     crate::log!("SWEET GPU: gpucc gx_gdscr {:#010x} (left alone)", cc.read(GPUCC_GX_GDSCR));
+     if !gdsc_on(&cc, "cx", GPUCC_CX_GDSCR) {
+         return;
+@@ -602,19 +652,33 @@ pub fn bringup(stage: u32) {
+         return;
+     }
+     branch_on(&cc, "gpucc", "cx_snoc_dvm", GPUCC_CX_SNOC_DVM_CBCR, 0);
+-    let Some(gmu) = Mmio::map(GMU, GMU_SIZE).map(Gmu) else {
+-        crate::log!("SWEET GPU: gmu map failed");
++    branch_on(&cc, "gpucc", "ahb", 0x1078, 0);
++    branch_on(&cc, "gpucc", "cx_apb", 0x1088, 0);
++    branch_on(&cc, "gpucc", "hub_aon", 0x1178, 0);
++    branch_on(&cc, "gpucc", "hub_cx_int", 0x1204, 0);
++    branch_on(&cc, "gpucc", "hlos1_smmu", 0x5000, 0);
++    let (Some(gmu_m), Some(rscc_m)) = (Mmio::map(GMU, GMU_SIZE), Mmio::map(RSCC_PA, RSCC_SIZE)) else {
++        crate::log!("SWEET GPU: gmu/rscc map failed");
+         return;
+     };
++    let gmu = Gmu(gmu_m, rscc_m);
+     for (name, reg) in GMU_REGS {
+         crate::log!("SWEET GPU: gmu {name} = {:#010x}", gmu.read(reg));
+     }
+     crate::log!("SWEET GPU: gmu itcm[0..2] = {:#010x} {:#010x}", gmu.read(0x1b400), gmu.read(0x1b401));
+-    crate::log!("SWEET GPU: stage A done (CX up, GMU registers readable)");
+-    if stage >= 3 && !rpmh_init(&gmu) {
++    if let Some(db) = crate::cmddb::CmdDb::open() {
++        for name in ["gfx.lvl", "mx.lvl", "cx.lvl", "ebi.lvl", "MC0", "SH0"] {
++            crate::cmddb::dump(&db, name);
++        }
++    }
++    crate::smmu::dump();
++    crate::log!("SWEET GPU: stage A done (SM8350 CX up, GMU+SMMU+cmd-db readable)");
++    crate::log!("SWEET GPU: step 1 rpmh_init");
++    if stage >= 2 && !rpmh_init(&gmu) {
+         return;
+     }
+-    let mem = if stage >= 4 { crate::gmumem::setup() } else { None };
++    crate::log!("SWEET GPU: step 2 gmumem::setup");
++    let mem = if stage >= 2 { crate::gmumem::setup() } else { None };
+     if let Some(m) = mem.as_ref() {
+         crate::gmumem::hfi_init(m);
+     }
+diff --git a/skyios-kernel/src/smmu.rs b/skyios-kernel/src/smmu.rs
+index da480f6..108f084 100644
+--- a/skyios-kernel/src/smmu.rs
++++ b/skyios-kernel/src/smmu.rs
+@@ -1,7 +1,7 @@
+ use crate::xnu::Mmio;
+ 
+-const SMMU: u64 = 0x0504_0000;
+-const SMMU_SIZE: usize = 0x10000;
++const SMMU: u64 = 0x03da_0000;
++const SMMU_SIZE: usize = 0x20000;
+ 
+ pub fn dump() {
+     let Some(s) = Mmio::map(SMMU, SMMU_SIZE) else {
