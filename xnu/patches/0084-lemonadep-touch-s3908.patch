@@ -40,10 +40,23 @@ index 51c7919..caca30f 100644
  		return EBUSY;
  	}
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 9c4f121..3ddbd70 100644
+index 9c4f121..24f04fd 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -545,6 +545,468 @@ touch_se_init(void)
+@@ -130,6 +130,12 @@ touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out,
+ 	}
+ 	cfg &= ~0x3ffu;
+ 	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++#if defined(ARM64_BOARD_CONFIG_LEMONADEP)
++	/* Claim APPS ownership of EGPIO-capable pins (e.g. GPIO 197: egpio_present=bit11, egpio_enable=bit12). */
++	if (cfg & (1u << 11)) {
++		cfg |= (1u << 12);
++	}
++#endif
+ 	touch_wr(st.gpio, off, cfg);
+ }
+ 
+@@ -545,6 +551,468 @@ touch_se_init(void)
  	return true;
  }
  
@@ -512,7 +525,7 @@ index 9c4f121..3ddbd70 100644
  static void
  touch_thread(void *arg, wait_result_t result)
  {
-@@ -558,6 +1020,12 @@ touch_thread(void *arg, wait_result_t result)
+@@ -558,6 +1026,12 @@ touch_thread(void *arg, wait_result_t result)
  	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
  	printf("SWEET TOUCH: starting in %u s\n", delay_s);
  	touch_wait(delay_s * 1000u);
