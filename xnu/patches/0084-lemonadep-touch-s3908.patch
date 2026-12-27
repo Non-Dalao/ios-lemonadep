@@ -516,7 +516,7 @@ index 9c4f121..24f04fd 100644
 +				}
 +			}
 +		}
-+		touch_wait(8);
++		touch_wait((irq_low || st.active) ? 4 : 12);
 +	}
 +	touch_report(0, st.x, st.y);
 +}
