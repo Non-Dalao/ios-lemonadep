@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
-index 51c7919..bbf5e9a 100644
+index 51c7919..caca30f 100644
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
 @@ -129,9 +129,16 @@ rh_map(void)
@@ -19,13 +19,15 @@ index 51c7919..bbf5e9a 100644
  		/* Firmware supplies the reserved RAM address; never scan physical RAM. */
  		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) ||
  		    size < RH_DB_HEADER || size > RH_DB_MAX ||
-@@ -328,10 +335,17 @@ int
+@@ -328,10 +335,19 @@ int
  sweet_rpmh_vreg_enable(const char *res, unsigned mv)
  {
  	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
 +#if defined(ARM64_BOARD_CONFIG_LEMONADEP)
-+	if (!res || strcmp(res, "ldoc3") || mv < 2800 || mv > 3400) {
-+		printf("SWEET RPMH: expected ldoc3 and 2800..3400 mV\n");
++	bool ok_l3 = res && !strcmp(res, "ldoc3") && mv >= 2800 && mv <= 3400;
++	bool ok_l8 = res && !strcmp(res, "ldoc8") && mv >= 1700 && mv <= 1950;
++	if (!ok_l3 && !ok_l8) {
++		printf("SWEET RPMH: expected ldoc3 (2800..3400) or ldoc8 (1700..1950) mV\n");
 +		return EINVAL;
 +	}
 +#else
@@ -38,10 +40,10 @@ index 51c7919..bbf5e9a 100644
  		return EBUSY;
  	}
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 9c4f121..066ad8f 100644
+index 9c4f121..3ddbd70 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -545,6 +545,464 @@ touch_se_init(void)
+@@ -545,6 +545,468 @@ touch_se_init(void)
  	return true;
  }
  
@@ -401,7 +403,7 @@ index 9c4f121..066ad8f 100644
 +				py = val;
 +				have_y = true;
 +			} else if (code == 24) {
-+				active_objects = val;
++				active_objects = val > TOUCH_MAX ? TOUCH_MAX : val;
 +				has_active_cnt = true;
 +			}
 +			break;
@@ -429,8 +431,9 @@ index 9c4f121..066ad8f 100644
 +	bb_rel(LEM_GPIO_SCL);
 +	touch_gpio(LEM_GPIO_IRQ, 0, 3, 0, false, false);
 +	touch_gpio(LEM_GPIO_RST, 0, 0, 0, true, false);
-+	int pwr = sweet_rpmh_vreg_enable("ldoc3", 3000);
-+	printf("SWEET TOUCH: lemonadep L3C RPMh rc=%d\n", pwr);
++	int pwr8 = sweet_rpmh_vreg_enable("ldoc8", 1800);
++	int pwr3 = sweet_rpmh_vreg_enable("ldoc3", 3000);
++	printf("SWEET TOUCH: lemonadep L8C(1.8V)=%d L3C(3.0V)=%d\n", pwr8, pwr3);
 +	touch_gpio(LEM_GPIO_1V8, 0, 0, 0, true, true);
 +	touch_gpio(LEM_GPIO_2V8, 0, 0, 0, true, true);
 +	touch_wait(15);
@@ -439,9 +442,12 @@ index 9c4f121..066ad8f 100644
 +	touch_gpio(LEM_GPIO_RST, 0, 0, 0, true, true);
 +	touch_wait(150);
 +
-+	printf("SWEET TOUCH: bb-i2c lines SDA=%u SCL=%u IRQ=%u RST=%u 2v8=%u 1v8=%u\n",
++	printf("SWEET TOUCH: bb-i2c lines SDA=%u SCL=%u IRQ=%u RST=%u 2v8=%u 1v8=%u cfg20=%#x cfg21=%#x cfg197=%#x\n",
 +	    bb_get(LEM_GPIO_SDA), bb_get(LEM_GPIO_SCL), bb_get(LEM_GPIO_IRQ),
-+	    bb_get(LEM_GPIO_RST), bb_get(LEM_GPIO_2V8), bb_get(LEM_GPIO_1V8));
++	    bb_get(LEM_GPIO_RST), bb_get(LEM_GPIO_2V8), bb_get(LEM_GPIO_1V8),
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(LEM_GPIO_SDA)),
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(LEM_GPIO_SCL)),
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(LEM_GPIO_1V8)));
 +
 +	uint8_t idbuf[64] = {0};
 +	unsigned idlen = 0;
@@ -506,7 +512,7 @@ index 9c4f121..066ad8f 100644
  static void
  touch_thread(void *arg, wait_result_t result)
  {
-@@ -558,6 +1016,12 @@ touch_thread(void *arg, wait_result_t result)
+@@ -558,6 +1020,12 @@ touch_thread(void *arg, wait_result_t result)
  	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
  	printf("SWEET TOUCH: starting in %u s\n", delay_s);
  	touch_wait(delay_s * 1000u);
